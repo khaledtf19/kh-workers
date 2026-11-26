@@ -752,6 +752,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "kh-bench"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "chrono",
+ "clap",
+ "kh-core",
+ "kh-db",
+ "kh-queue",
+ "serde_json",
+ "sqlx",
+ "tokio",
+ "tokio-util",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "kh-core"
 version = "0.1.0"
 dependencies = [

@@ -1,0 +1,19 @@
+[package]
+name = "kh-bench"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+kh-core = { path = "../kh-core" }
+kh-db = { path = "../kh-db" }
+kh-queue = { path = "../kh-queue" }
+anyhow.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+clap.workspace = true
+serde_json.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing-subscriber.workspace = true
