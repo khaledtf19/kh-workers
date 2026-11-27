@@ -48,57 +48,43 @@ impl PgJobs {
 
     /// Claim up to `limit` due jobs for `worker_id`.
     ///
-    /// The claim is the first statement of an explicit transaction:
-    ///
-    /// 1. `SELECT ... FOR UPDATE SKIP LOCKED` locks a batch of due jobs. Any
-    ///    row another worker already holds is skipped instead of blocking.
-    /// 2. The locked rows are marked `running` in the same transaction, so no
-    ///    other worker can take them before the commit.
+    /// The claim is a single statement: a `FOR UPDATE SKIP LOCKED` CTE picks
+    /// due rows, and the same statement marks them `running` before it
+    /// returns. Locks are held until the statement commits, so no other worker
+    /// can take the rows, and a worker already holding a row is skipped rather
+    /// than waited on. One statement means one round trip and one commit per
+    /// batch instead of two statements in an explicit transaction.
     pub async fn claim(&self, worker_id: &str, limit: i64) -> Result<Vec<Job>, DbError> {
         if limit <= 0 {
             return Ok(Vec::new());
         }
 
-        let mut tx = self.pool.begin().await?;
-
-        let ids = sqlx::query_scalar::<_, i64>(
+        let rows = sqlx::query_as::<_, JobRow>(
             r#"
-            SELECT id
-            FROM jobs
-            WHERE status = 'pending'
-              AND run_at <= now()
-            ORDER BY run_at, created_at
-            FOR UPDATE SKIP LOCKED
-            LIMIT $1
+            WITH picked AS (
+                SELECT id
+                FROM jobs
+                WHERE status = 'pending'
+                  AND run_at <= now()
+                ORDER BY run_at, created_at
+                FOR UPDATE SKIP LOCKED
+                LIMIT $1
+            )
+            UPDATE jobs AS j
+            SET status = 'running',
+                worker_id = $2,
+                claimed_at = now(),
+                heartbeat_at = now(),
+                attempts = j.attempts + 1
+            FROM picked
+            WHERE j.id = picked.id
+            RETURNING j.*
             "#,
         )
         .bind(limit)
-        .fetch_all(&mut *tx)
-        .await?;
-
-        if ids.is_empty() {
-            tx.rollback().await?;
-            return Ok(Vec::new());
-        }
-
-        let rows = sqlx::query_as::<_, JobRow>(
-            r#"
-            UPDATE jobs
-            SET status = 'running',
-                worker_id = $1,
-                claimed_at = now(),
-                heartbeat_at = now(),
-                attempts = attempts + 1
-            WHERE id = ANY($2)
-            RETURNING *
-            "#,
-        )
         .bind(worker_id)
-        .bind(ids)
-        .fetch_all(&mut *tx)
+        .fetch_all(&self.pool)
         .await?;
-
-        tx.commit().await?;
 
         tracing::debug!(worker_id, claimed = rows.len(), "claimed jobs");
 
@@ -111,44 +97,122 @@ impl PgJobs {
     ///
     /// Returns `false` if the worker no longer owns the job.
     pub async fn heartbeat(&self, id: JobId, worker_id: &str) -> Result<bool, DbError> {
-        let result = sqlx::query(
+        Ok(!self
+            .heartbeat_many(std::slice::from_ref(&id), worker_id)
+            .await?
+            .is_empty())
+    }
+
+    /// Extend the leases of several running jobs in one statement.
+    ///
+    /// Returns the ids the worker still owns. Ids missing from the result have
+    /// been reaped or claimed by someone else.
+    pub async fn heartbeat_many(
+        &self,
+        ids: &[JobId],
+        worker_id: &str,
+    ) -> Result<Vec<JobId>, DbError> {
+        let ids = job_ids(ids);
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let renewed = sqlx::query_scalar::<_, i64>(
             r#"
             UPDATE jobs
             SET heartbeat_at = now()
-            WHERE id = $1
+            WHERE id = ANY($1)
               AND status = 'running'
               AND worker_id = $2
+            RETURNING id
             "#,
         )
-        .bind(id.0)
+        .bind(&ids)
         .bind(worker_id)
-        .execute(&self.pool)
+        .fetch_all(&self.pool)
         .await?;
 
-        Ok(result.rows_affected() == 1)
+        Ok(renewed.into_iter().map(JobId).collect())
     }
 
     /// Mark a running job as completed.
     ///
     /// Returns `false` if the worker no longer owns the job.
     pub async fn complete(&self, id: JobId, worker_id: &str) -> Result<bool, DbError> {
-        let result = sqlx::query(
+        Ok(!self
+            .complete_many(std::slice::from_ref(&id), worker_id)
+            .await?
+            .is_empty())
+    }
+
+    /// Mark several running jobs as completed in one statement.
+    ///
+    /// Returns the ids that were still owned by `worker_id`; ids missing from
+    /// the result lost their lease before the write landed.
+    pub async fn complete_many(
+        &self,
+        ids: &[JobId],
+        worker_id: &str,
+    ) -> Result<Vec<JobId>, DbError> {
+        let ids = job_ids(ids);
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let completed = sqlx::query_scalar::<_, i64>(
             r#"
             UPDATE jobs
             SET status = 'completed',
                 completed_at = now(),
                 last_error = NULL
-            WHERE id = $1
+            WHERE id = ANY($1)
               AND status = 'running'
               AND worker_id = $2
+            RETURNING id
             "#,
         )
-        .bind(id.0)
+        .bind(&ids)
         .bind(worker_id)
-        .execute(&self.pool)
+        .fetch_all(&self.pool)
         .await?;
 
-        Ok(result.rows_affected() == 1)
+        Ok(completed.into_iter().map(JobId).collect())
+    }
+
+    /// Return leased jobs that were never started to `pending` in one
+    /// statement, unwinding the attempt the claim consumed.
+    ///
+    /// Returns the ids that were still owned by `worker_id`.
+    pub async fn release_many(
+        &self,
+        ids: &[JobId],
+        worker_id: &str,
+    ) -> Result<Vec<JobId>, DbError> {
+        let ids = job_ids(ids);
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let released = sqlx::query_scalar::<_, i64>(
+            r#"
+            UPDATE jobs
+            SET status = 'pending',
+                attempts = GREATEST(attempts - 1, 0),
+                worker_id = NULL,
+                claimed_at = NULL,
+                heartbeat_at = NULL
+            WHERE id = ANY($1)
+              AND status = 'running'
+              AND worker_id = $2
+            RETURNING id
+            "#,
+        )
+        .bind(&ids)
+        .bind(worker_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(released.into_iter().map(JobId).collect())
     }
 
     /// Return a running job to `pending`, scheduled at `run_at`.
@@ -340,6 +404,10 @@ impl PgJobs {
 
         Ok(stats)
     }
+}
+
+fn job_ids(ids: &[JobId]) -> Vec<i64> {
+    ids.iter().map(|id| id.0).collect()
 }
 
 /// Counts returned by [`PgJobs::reap`].

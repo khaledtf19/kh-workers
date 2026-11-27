@@ -28,6 +28,7 @@ impl Config {
 
         let queue = QueueConfig {
             concurrency: env_parse("WORKER_CONCURRENCY", 4)?,
+            batch_size: env_parse("WORKER_BATCH_SIZE", 8)?,
             poll_interval: Duration::from_millis(env_parse("POLL_INTERVAL_MS", 5_000)?),
             shutdown_grace: Duration::from_secs(env_parse("SHUTDOWN_GRACE_SECS", 30)?),
             reaper_interval: Duration::from_secs(env_parse("REAPER_INTERVAL_SECS", 30)?),

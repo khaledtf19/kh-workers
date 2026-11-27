@@ -175,6 +175,7 @@ async fn run_worker(config: Config, no_migrate: bool) -> Result<()> {
     tracing::info!(
         worker_id,
         concurrency = config.queue.concurrency,
+        batch_size = config.queue.batch_size,
         "worker started"
     );
 

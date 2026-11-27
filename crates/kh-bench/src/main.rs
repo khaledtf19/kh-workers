@@ -47,6 +47,10 @@ struct Args {
     #[arg(long, default_value_t = 4)]
     concurrency: usize,
 
+    /// Jobs claimed and completions flushed per transaction per slot.
+    #[arg(long, default_value_t = 8)]
+    batch: usize,
+
     /// Simulated work per job, in microseconds.
     #[arg(long, default_value_t = 0)]
     work_us: u64,
@@ -81,7 +85,7 @@ async fn run(args: Args) -> Result<()> {
     control.migrate().await.context("failed to migrate")?;
 
     println!(
-        "run\tjobs\tworkers\tslots\tseed_ms\telapsed_s\tjobs_per_s\tp50_proc_ms\tp95_proc_ms\tp99_proc_ms\tp50_wait_ms\tp95_wait_ms\tcompleted\tfailed"
+        "run\tjobs\tworkers\tslots\tbatch\tseed_ms\telapsed_s\tjobs_per_s\tp50_proc_ms\tp95_proc_ms\tp99_proc_ms\tp50_wait_ms\tp95_wait_ms\tcompleted\tfailed"
     );
 
     for run in 1..=args.runs {
@@ -110,6 +114,9 @@ fn validate(args: &Args) -> Result<()> {
     }
     if args.concurrency == 0 {
         bail!("--concurrency must be at least 1");
+    }
+    if args.batch == 0 {
+        bail!("--batch must be at least 1");
     }
     if args.runs == 0 {
         bail!("--runs must be at least 1");
@@ -219,6 +226,7 @@ async fn run_once(args: &Args, control: &Db, run: u32) -> Result<Sample> {
         jobs: args.jobs,
         workers: args.workers,
         slots: args.workers * args.concurrency,
+        batch: args.batch,
         seed_ms,
         elapsed,
         throughput: metrics.completed as f64 / elapsed,
@@ -310,6 +318,7 @@ async fn warm_pool(pool: &sqlx::PgPool, connections: usize) -> Result<()> {
 fn queue_config(args: &Args) -> QueueConfig {
     QueueConfig {
         concurrency: args.concurrency,
+        batch_size: args.batch,
         poll_interval: StdDuration::from_secs(1),
         shutdown_grace: StdDuration::from_secs(5),
         ..QueueConfig::default()
@@ -352,6 +361,7 @@ struct Sample {
     jobs: i64,
     workers: usize,
     slots: usize,
+    batch: usize,
     seed_ms: u128,
     elapsed: f64,
     throughput: f64,
@@ -368,11 +378,12 @@ impl fmt::Display for Sample {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            "{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.1}\t{:.3}\t{:.3}\t{:.3}\t{:.1}\t{:.1}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{:.3}\t{:.1}\t{:.3}\t{:.3}\t{:.3}\t{:.1}\t{:.1}\t{}\t{}",
             self.run,
             self.jobs,
             self.workers,
             self.slots,
+            self.batch,
             self.seed_ms,
             self.elapsed,
             self.throughput,

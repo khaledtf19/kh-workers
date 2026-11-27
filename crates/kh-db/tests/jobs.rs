@@ -280,3 +280,71 @@ async fn enqueue_notifies_listeners(pool: PgPool) -> Result<(), DbError> {
     assert_eq!(notification.channel(), JOBS_READY_CHANNEL);
     Ok(())
 }
+
+#[sqlx::test]
+async fn complete_many_only_touches_owned_jobs(pool: PgPool) -> Result<(), DbError> {
+    let jobs = repo(pool);
+    let mine = jobs.claim("worker-a", 2).await?;
+    let other = jobs.enqueue(&NewJob::new("work", json!({}))).await?;
+    jobs.claim("worker-b", 10).await?;
+
+    let mut ids: Vec<JobId> = mine.iter().map(|job| job.id).collect();
+    ids.push(other.id);
+
+    let completed = jobs.complete_many(&ids, "worker-a").await?;
+    assert_eq!(
+        completed
+            .into_iter()
+            .collect::<std::collections::HashSet<_>>(),
+        mine.iter().map(|job| job.id).collect()
+    );
+
+    for job in mine {
+        assert_eq!(
+            jobs.get(job.id).await?.expect("job exists").status,
+            JobStatus::Completed
+        );
+    }
+    assert_eq!(
+        jobs.get(other.id).await?.expect("job exists").status,
+        JobStatus::Running
+    );
+    Ok(())
+}
+
+#[sqlx::test]
+async fn heartbeat_many_reports_lost_leases(pool: PgPool) -> Result<(), DbError> {
+    let jobs = repo(pool);
+    let claimed = jobs.claim("worker-a", 2).await?;
+    let ids: Vec<JobId> = claimed.iter().map(|job| job.id).collect();
+
+    assert_eq!(jobs.heartbeat_many(&ids, "worker-b").await?.len(), 0);
+    assert_eq!(
+        jobs.heartbeat_many(&ids, "worker-a").await?.len(),
+        ids.len()
+    );
+    Ok(())
+}
+
+#[sqlx::test]
+async fn release_many_refunds_unstarted_attempts(pool: PgPool) -> Result<(), DbError> {
+    let jobs = repo(pool);
+    let claimed = jobs.claim("worker-a", 2).await?;
+    let ids: Vec<JobId> = claimed.iter().map(|job| job.id).collect();
+
+    assert_eq!(jobs.release_many(&ids, "worker-a").await?.len(), ids.len());
+
+    for id in &ids {
+        let stored = jobs.get(*id).await?.expect("job exists");
+        assert_eq!(stored.status, JobStatus::Pending);
+        assert_eq!(stored.attempts, 0);
+        assert!(stored.worker_id.is_none());
+        assert!(stored.claimed_at.is_none());
+        assert!(stored.heartbeat_at.is_none());
+    }
+
+    let reclaimed = jobs.claim("worker-b", 10).await?;
+    assert_eq!(reclaimed.len(), ids.len());
+    assert!(reclaimed.iter().all(|job| job.attempts == 1));
+    Ok(())
+}

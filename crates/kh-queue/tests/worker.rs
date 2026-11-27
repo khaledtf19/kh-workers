@@ -36,6 +36,7 @@ fn jobs(pool: &PgPool) -> PgJobs {
 fn config() -> QueueConfig {
     QueueConfig {
         concurrency: 2,
+        batch_size: 1,
         poll_interval: Duration::from_millis(50),
         shutdown_grace: Duration::from_secs(2),
         reaper_interval: Duration::from_secs(60),
