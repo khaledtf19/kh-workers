@@ -321,3 +321,292 @@ async fn heartbeats_keep_long_jobs_alive(pool: PgPool) -> Result<(), Box<dyn std
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     Ok(())
 }
+
+#[sqlx::test(migrations = "../kh-db/migrations")]
+async fn slow_job_does_not_block_fast_jobs_in_same_batch(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let registry = Registry::new()
+        .with(
+            "slow",
+            TestHandler {
+                f: |_ctx: JobContext, _payload: Value| async {
+                    tokio::time::sleep(Duration::from_millis(800)).await;
+                    Ok(())
+                },
+            },
+        )
+        .with(
+            "fast",
+            TestHandler {
+                f: |_ctx: JobContext, _payload: Value| async { Ok(()) },
+            },
+        );
+
+    let jobs = jobs(&pool);
+    let slow = jobs.enqueue(&NewJob::new("slow", json!({}))).await?;
+    let mut fast_ids = Vec::new();
+    for i in 0..3 {
+        fast_ids.push(
+            jobs.enqueue(&NewJob::new("fast", json!({ "i": i })))
+                .await?
+                .id,
+        );
+    }
+
+    let mut cfg = config();
+    cfg.concurrency = 2;
+    cfg.batch_size = 4;
+
+    let started = tokio::time::Instant::now();
+    let (shutdown, handle) = start_worker(&pool, registry, cfg);
+
+    for id in fast_ids {
+        wait_for_status(&jobs, id, JobStatus::Completed).await;
+    }
+    assert!(
+        started.elapsed() < Duration::from_millis(450),
+        "fast jobs waited behind slow job in the same batch ({:?})",
+        started.elapsed()
+    );
+
+    wait_for_status(&jobs, slow.id, JobStatus::Completed).await;
+    stop_worker(shutdown, handle).await;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../kh-db/migrations")]
+async fn heartbeats_survive_consecutive_sub_interval_jobs(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let registry = Registry::new()
+        .with(
+            "slow",
+            TestHandler {
+                f: |_ctx: JobContext, _payload: Value| async {
+                    tokio::time::sleep(Duration::from_secs(4)).await;
+                    Ok(())
+                },
+            },
+        )
+        .with(
+            "fast",
+            TestHandler {
+                f: |_ctx: JobContext, _payload: Value| async {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    Ok(())
+                },
+            },
+        );
+
+    let jobs = jobs(&pool);
+    let slow = jobs
+        .enqueue(&NewJob::new("slow", json!({})).timeout(chrono::Duration::seconds(6)))
+        .await?;
+
+    let mut cfg = config();
+    cfg.concurrency = 2;
+    cfg.batch_size = 1;
+    cfg.stale_after = Duration::from_secs(3);
+
+    let (shutdown, handle) = start_worker(&pool, registry, cfg);
+    wait_for_status(&jobs, slow.id, JobStatus::Running).await;
+
+    // Continuously feed fast jobs (< 2s heartbeat interval) while slow runs.
+    let mut fast_ids = Vec::new();
+    for i in 0..15 {
+        let fast = jobs
+            .enqueue(&NewJob::new("fast", json!({ "i": i })))
+            .await?;
+        fast_ids.push(fast.id);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+
+    let running = jobs.get(slow.id).await?.expect("slow job exists");
+    assert_eq!(running.status, JobStatus::Running);
+
+    let reaped = jobs.reap(chrono::Duration::seconds(3)).await?;
+    assert_eq!(reaped.requeued, 0);
+    assert_eq!(reaped.failed, 0);
+
+    wait_for_status(&jobs, slow.id, JobStatus::Completed).await;
+    for id in fast_ids {
+        wait_for_status(&jobs, id, JobStatus::Completed).await;
+    }
+    stop_worker(shutdown, handle).await;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../kh-db/migrations")]
+async fn lost_lease_abandons_running_handler(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::sync::atomic::AtomicBool;
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    let started = Arc::new(tokio::sync::Notify::new());
+    let dropped = Arc::new(AtomicBool::new(false));
+    let started_handler = started.clone();
+    let dropped_handler = dropped.clone();
+
+    let registry = Registry::new().with(
+        "long",
+        TestHandler {
+            f: move |_ctx: JobContext, _payload: Value| {
+                let started = started_handler.clone();
+                let dropped = dropped_handler.clone();
+                async move {
+                    let _guard = DropFlag(dropped);
+                    started.notify_one();
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    Ok(())
+                }
+            },
+        },
+    );
+
+    let jobs = jobs(&pool);
+    let job = jobs
+        .enqueue(&NewJob::new("long", json!({})).timeout(chrono::Duration::seconds(3)))
+        .await?;
+
+    let mut cfg = config();
+    cfg.concurrency = 1;
+    cfg.batch_size = 1;
+
+    let (shutdown, handle) = start_worker(&pool, registry, cfg);
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("handler did not start");
+
+    // Simulate lease loss to another worker.
+    sqlx::query("UPDATE jobs SET worker_id = 'other-worker' WHERE id = $1")
+        .bind(job.id.0)
+        .execute(&pool)
+        .await?;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+    while !dropped.load(Ordering::SeqCst) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "handler was not cancelled after lease loss"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    stop_worker(shutdown, handle).await;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../kh-db/migrations")]
+async fn wakeup_is_not_lost_with_long_poll_interval(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let registry = Registry::new().with(
+        "ping",
+        TestHandler {
+            f: |_ctx: JobContext, _payload: Value| async { Ok(()) },
+        },
+    );
+
+    let mut cfg = config();
+    cfg.concurrency = 2;
+    cfg.batch_size = 2;
+    cfg.poll_interval = Duration::from_secs(30);
+
+    let (shutdown, handle) = start_worker(&pool, registry, cfg);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    let jobs = jobs(&pool);
+    let started = tokio::time::Instant::now();
+    let mut ids = Vec::new();
+    for i in 0..5 {
+        ids.push(
+            jobs.enqueue(&NewJob::new("ping", json!({ "i": i })))
+                .await?
+                .id,
+        );
+    }
+
+    for id in ids {
+        wait_for_status(&jobs, id, JobStatus::Completed).await;
+    }
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "worker missed NOTIFY and fell back to 30s poll ({:?})",
+        started.elapsed()
+    );
+
+    stop_worker(shutdown, handle).await;
+    Ok(())
+}
+
+#[sqlx::test(migrations = "../kh-db/migrations")]
+async fn shutdown_releases_unstarted_buffered_jobs(
+    pool: PgPool,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let started = Arc::new(tokio::sync::Notify::new());
+    let started_handler = started.clone();
+
+    let registry = Registry::new().with(
+        "slow",
+        TestHandler {
+            f: move |_ctx: JobContext, _payload: Value| {
+                let started = started_handler.clone();
+                async move {
+                    started.notify_one();
+                    tokio::time::sleep(Duration::from_millis(400)).await;
+                    Ok(())
+                }
+            },
+        },
+    );
+
+    let jobs = jobs(&pool);
+    let mut ids = Vec::new();
+    for i in 0..4 {
+        ids.push(
+            jobs.enqueue(&NewJob::new("slow", json!({ "i": i })))
+                .await?
+                .id,
+        );
+    }
+
+    let mut cfg = config();
+    cfg.concurrency = 1;
+    cfg.batch_size = 4;
+
+    let (shutdown, handle) = start_worker(&pool, registry, cfg);
+    tokio::time::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("first job did not start");
+
+    stop_worker(shutdown, handle).await;
+
+    let mut completed = 0;
+    let mut pending = 0;
+    for id in ids {
+        let stored = jobs.get(id).await?.expect("job exists");
+        match stored.status {
+            JobStatus::Completed => completed += 1,
+            JobStatus::Pending => {
+                pending += 1;
+                assert_eq!(stored.attempts, 0);
+                assert!(stored.worker_id.is_none());
+                assert!(stored.claimed_at.is_none());
+                assert!(stored.heartbeat_at.is_none());
+            }
+            other => panic!("unexpected status {other:?} for job {id}"),
+        }
+    }
+
+    assert_eq!(completed, 1);
+    assert_eq!(pending, 3);
+    Ok(())
+}

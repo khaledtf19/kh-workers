@@ -17,15 +17,28 @@ impl PgJobs {
         Self { pool }
     }
 
-    /// Insert a new job and notify listeners once the insert commits.
+    /// Insert a new job and notify listeners once the insert commits if the
+    /// job is already due.
+    ///
+    /// Runs as a single-statement CTE (`1` round-trip instead of `BEGIN` +
+    /// `INSERT` + `pg_notify` + `COMMIT`).
     pub async fn enqueue(&self, job: &NewJob) -> Result<Job, DbError> {
-        let mut tx = self.pool.begin().await?;
-
         let row = sqlx::query_as::<_, JobRow>(
             r#"
-            INSERT INTO jobs (kind, payload, max_attempts, run_at, timeout)
-            VALUES ($1, $2, $3, COALESCE($4, now()), $5)
-            RETURNING *
+            WITH inserted AS (
+                INSERT INTO jobs (kind, payload, max_attempts, run_at, timeout)
+                VALUES ($1, $2, $3, COALESCE($4, now()), $5)
+                RETURNING *
+            ),
+            notified AS MATERIALIZED (
+                SELECT CASE
+                    WHEN EXISTS (SELECT 1 FROM inserted WHERE run_at <= now())
+                    THEN pg_notify($6, '')
+                END AS _done
+            )
+            SELECT inserted.*
+            FROM inserted
+            CROSS JOIN notified
             "#,
         )
         .bind(&job.kind)
@@ -33,27 +46,83 @@ impl PgJobs {
         .bind(job.max_attempts)
         .bind(job.run_at)
         .bind(job.timeout)
-        .fetch_one(&mut *tx)
+        .bind(JOBS_READY_CHANNEL)
+        .fetch_one(&self.pool)
         .await?;
 
-        sqlx::query("SELECT pg_notify($1, '')")
-            .bind(JOBS_READY_CHANNEL)
-            .execute(&mut *tx)
-            .await?;
-
-        tx.commit().await?;
-
         Job::try_from(row)
+    }
+
+    /// Insert a batch of jobs in a single `UNNEST` statement and send at most
+    /// one `NOTIFY` if any inserted job is already due.
+    pub async fn enqueue_many(&self, jobs: &[NewJob]) -> Result<Vec<Job>, DbError> {
+        if jobs.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let mut kinds = Vec::with_capacity(jobs.len());
+        let mut payloads = Vec::with_capacity(jobs.len());
+        let mut max_attempts = Vec::with_capacity(jobs.len());
+        let mut run_ats = Vec::with_capacity(jobs.len());
+        let mut timeouts = Vec::with_capacity(jobs.len());
+
+        for job in jobs {
+            kinds.push(job.kind.as_str());
+            payloads.push(&job.payload);
+            max_attempts.push(job.max_attempts);
+            run_ats.push(job.run_at);
+            timeouts.push(duration_to_pg_interval(job.timeout)?);
+        }
+
+        let rows = sqlx::query_as::<_, JobRow>(
+            r#"
+            WITH inserted AS (
+                INSERT INTO jobs (kind, payload, max_attempts, run_at, timeout)
+                SELECT
+                    u.kind,
+                    u.payload,
+                    u.max_attempts,
+                    COALESCE(u.run_at, now()),
+                    u.timeout
+                FROM UNNEST(
+                    $1::text[],
+                    $2::jsonb[],
+                    $3::int4[],
+                    $4::timestamptz[],
+                    $5::interval[]
+                ) AS u(kind, payload, max_attempts, run_at, timeout)
+                RETURNING *
+            ),
+            notified AS MATERIALIZED (
+                SELECT CASE
+                    WHEN EXISTS (SELECT 1 FROM inserted WHERE run_at <= now())
+                    THEN pg_notify($6, '')
+                END AS _done
+            )
+            SELECT inserted.*
+            FROM inserted
+            CROSS JOIN notified
+            "#,
+        )
+        .bind(&kinds)
+        .bind(&payloads)
+        .bind(&max_attempts)
+        .bind(&run_ats)
+        .bind(&timeouts)
+        .bind(JOBS_READY_CHANNEL)
+        .fetch_all(&self.pool)
+        .await?;
+
+        rows.into_iter()
+            .map(Job::try_from)
+            .collect::<Result<Vec<_>, _>>()
     }
 
     /// Claim up to `limit` due jobs for `worker_id`.
     ///
     /// The claim is a single statement: a `FOR UPDATE SKIP LOCKED` CTE picks
-    /// due rows, and the same statement marks them `running` before it
-    /// returns. Locks are held until the statement commits, so no other worker
-    /// can take the rows, and a worker already holding a row is skipped rather
-    /// than waited on. One statement means one round trip and one commit per
-    /// batch instead of two statements in an explicit transaction.
+    /// due rows by `ctid`, and the outer `UPDATE` joins on `ctid` (a direct
+    /// `Tid Scan` with no secondary B-tree lookup) to mark them `running`.
     pub async fn claim(&self, worker_id: &str, limit: i64) -> Result<Vec<Job>, DbError> {
         if limit <= 0 {
             return Ok(Vec::new());
@@ -62,11 +131,11 @@ impl PgJobs {
         let rows = sqlx::query_as::<_, JobRow>(
             r#"
             WITH picked AS (
-                SELECT id
+                SELECT ctid
                 FROM jobs
                 WHERE status = 'pending'
                   AND run_at <= now()
-                ORDER BY run_at, created_at
+                ORDER BY run_at, id
                 FOR UPDATE SKIP LOCKED
                 LIMIT $1
             )
@@ -77,7 +146,7 @@ impl PgJobs {
                 heartbeat_at = now(),
                 attempts = j.attempts + 1
             FROM picked
-            WHERE j.id = picked.id
+            WHERE j.ctid = picked.ctid
             RETURNING j.*
             "#,
         )
@@ -282,55 +351,49 @@ impl PgJobs {
             return Ok(0);
         }
 
-        let mut tx = self.pool.begin().await?;
-
-        let ids = sqlx::query_scalar::<_, i64>(
+        let requeued = sqlx::query_scalar::<_, i64>(
             r#"
-            SELECT id
-            FROM jobs
-            WHERE status = 'failed'
-              AND ($1::text IS NULL OR kind = $1)
-            ORDER BY completed_at, id
-            FOR UPDATE SKIP LOCKED
-            LIMIT $2
+            WITH picked AS (
+                SELECT ctid
+                FROM jobs
+                WHERE status = 'failed'
+                  AND ($1::text IS NULL OR kind = $1)
+                ORDER BY completed_at, id
+                FOR UPDATE SKIP LOCKED
+                LIMIT $2
+            ),
+            updated AS (
+                UPDATE jobs AS j
+                SET status = 'pending',
+                    attempts = 0,
+                    run_at = now(),
+                    worker_id = NULL,
+                    claimed_at = NULL,
+                    heartbeat_at = NULL,
+                    completed_at = NULL,
+                    last_error = NULL
+                FROM picked
+                WHERE j.ctid = picked.ctid
+                RETURNING j.id
+            ),
+            notified AS MATERIALIZED (
+                SELECT CASE
+                    WHEN EXISTS (SELECT 1 FROM updated)
+                    THEN pg_notify($3, '')
+                END AS _done
+            )
+            SELECT count(updated.id)
+            FROM notified
+            LEFT JOIN updated ON true
             "#,
         )
         .bind(kind)
         .bind(limit)
-        .fetch_all(&mut *tx)
+        .bind(JOBS_READY_CHANNEL)
+        .fetch_one(&self.pool)
         .await?;
 
-        if ids.is_empty() {
-            tx.rollback().await?;
-            return Ok(0);
-        }
-
-        let result = sqlx::query(
-            r#"
-            UPDATE jobs
-            SET status = 'pending',
-                attempts = 0,
-                run_at = now(),
-                worker_id = NULL,
-                claimed_at = NULL,
-                heartbeat_at = NULL,
-                completed_at = NULL,
-                last_error = NULL
-            WHERE id = ANY($1)
-            "#,
-        )
-        .bind(&ids)
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query("SELECT pg_notify($1, '')")
-            .bind(JOBS_READY_CHANNEL)
-            .execute(&mut *tx)
-            .await?;
-
-        tx.commit().await?;
-
-        Ok(result.rows_affected())
+        Ok(requeued.max(0) as u64)
     }
 
     /// Requeue or fail running jobs whose heartbeat is older than
@@ -406,8 +469,31 @@ impl PgJobs {
     }
 }
 
+/// Sort and deduplicate job ids so multi-row `ANY($1)` updates acquire tuple
+/// locks in a deterministic order.
 fn job_ids(ids: &[JobId]) -> Vec<i64> {
-    ids.iter().map(|id| id.0).collect()
+    let mut out: Vec<i64> = ids.iter().map(|id| id.0).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Convert a `chrono::Duration` to a plain day/microsecond [`PgInterval`].
+fn duration_to_pg_interval(duration: Duration) -> Result<PgInterval, DbError> {
+    const US_PER_DAY: i64 = 86_400_000_000;
+
+    let total_us = duration
+        .num_microseconds()
+        .ok_or_else(|| DbError::UnsupportedInterval("interval out of range".to_owned()))?;
+    let days = i32::try_from(total_us / US_PER_DAY)
+        .map_err(|_| DbError::UnsupportedInterval("interval out of range".to_owned()))?;
+    let microseconds = total_us % US_PER_DAY;
+
+    Ok(PgInterval {
+        months: 0,
+        days,
+        microseconds,
+    })
 }
 
 /// Counts returned by [`PgJobs::reap`].
