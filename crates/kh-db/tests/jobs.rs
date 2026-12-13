@@ -348,3 +348,61 @@ async fn release_many_refunds_unstarted_attempts(pool: PgPool) -> Result<(), DbE
     assert!(reclaimed.iter().all(|job| job.attempts == 1));
     Ok(())
 }
+
+#[sqlx::test]
+async fn enqueue_many_persists_and_notifies_once(pool: PgPool) -> Result<(), DbError> {
+    let mut listener = PgListener::connect_with(&pool).await?;
+    listener.listen(JOBS_READY_CHANNEL).await?;
+
+    let jobs = repo(pool);
+    let batch = vec![
+        NewJob::new("email", json!({ "i": 1 })).max_attempts(5),
+        NewJob::new("resize", json!({ "i": 2 })).timeout(Duration::minutes(2)),
+    ];
+
+    let inserted = jobs.enqueue_many(&batch).await?;
+    assert_eq!(inserted.len(), 2);
+    assert_eq!(inserted[0].kind, "email");
+    assert_eq!(inserted[0].max_attempts, 5);
+    assert_eq!(inserted[0].status, JobStatus::Pending);
+    assert_eq!(inserted[1].kind, "resize");
+    assert_eq!(inserted[1].timeout, Duration::minutes(2));
+
+    let notification = tokio::time::timeout(std::time::Duration::from_secs(5), listener.recv())
+        .await
+        .expect("timed out waiting for batch notification")?;
+    assert_eq!(notification.channel(), JOBS_READY_CHANNEL);
+
+    let extra = tokio::time::timeout(std::time::Duration::from_millis(100), listener.recv()).await;
+    assert!(extra.is_err(), "expected at most one NOTIFY per batch");
+    Ok(())
+}
+
+#[sqlx::test]
+async fn delayed_enqueue_does_not_notify_immediately(pool: PgPool) -> Result<(), DbError> {
+    let mut listener = PgListener::connect_with(&pool).await?;
+    listener.listen(JOBS_READY_CHANNEL).await?;
+
+    let jobs = repo(pool);
+    jobs.enqueue(&NewJob::new("later", json!({})).delay(Duration::hours(1)))
+        .await?;
+
+    let single = tokio::time::timeout(std::time::Duration::from_millis(120), listener.recv()).await;
+    assert!(
+        single.is_err(),
+        "delayed enqueue should not fire immediate NOTIFY"
+    );
+
+    jobs.enqueue_many(&[
+        NewJob::new("later_a", json!({})).delay(Duration::hours(1)),
+        NewJob::new("later_b", json!({})).delay(Duration::hours(2)),
+    ])
+    .await?;
+
+    let batch = tokio::time::timeout(std::time::Duration::from_millis(120), listener.recv()).await;
+    assert!(
+        batch.is_err(),
+        "all-delayed enqueue_many should not fire immediate NOTIFY"
+    );
+    Ok(())
+}

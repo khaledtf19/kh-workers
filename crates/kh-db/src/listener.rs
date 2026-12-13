@@ -18,7 +18,9 @@ pub struct JobListener {
 
 impl JobListener {
     pub(crate) fn spawn(pool: PgPool) -> Self {
-        let (tx, rx) = mpsc::channel(64);
+        // Coalesce burst notifications into a single pending wake-up token so a
+        // flood of `NOTIFY` messages never applies backpressure to `PgListener`.
+        let (tx, rx) = mpsc::channel(1);
         let task = tokio::spawn(listen_loop(pool, tx));
         Self { rx, task }
     }
@@ -63,11 +65,10 @@ async fn listen_loop(pool: PgPool, tx: mpsc::Sender<()>) {
 
         loop {
             match listener.recv().await {
-                Ok(_) => {
-                    if tx.send(()).await.is_err() {
-                        return;
-                    }
-                }
+                Ok(_) => match tx.try_send(()) {
+                    Ok(()) | Err(mpsc::error::TrySendError::Full(())) => {}
+                    Err(mpsc::error::TrySendError::Closed(())) => return,
+                },
                 Err(error) => {
                     if tx.is_closed() {
                         return;
